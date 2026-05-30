@@ -12,6 +12,9 @@ DerivedData/
 !default.perspectivev3
 xcuserdata/
 
+## Secrets
+fastlane/.env
+
 ## Other
 *.moved-aside
 *.xccheckout
