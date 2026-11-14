@@ -1,0 +1,149 @@
+name: 5. Heartbeat
+run-name: Heartbeat (${{ github.event_name }})
+
+# Why this exists
+#   The "4. Build Loop" workflow keeps getting switched off in Loop forks
+#   (state "disabled_manually", cause unknown - see LoopDocs "Automatic Update & Build").
+#   When that happens its Sunday schedule silently stops and the TestFlight build
+#   expires after 90 days.
+#
+# What this does, once a day
+#   1. Re-enables "4. Build Loop" (and this workflow).
+#   2. Looks up the last run whose Build job really succeeded.
+#   3. If that is MAX_AGE_DAYS old or more (or there is none), starts a build.
+#
+# A build only needs the workflow to be enabled at the moment it is started,
+# so it does not matter if it is switched off again afterwards.
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Start a build now, even if the last one is recent"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 10 * * *" # daily at UTC 10:17
+
+env:
+  GH_TOKEN: ${{ secrets.GH_PAT }}
+  REPO: ${{ github.repository }}
+  BUILD_WORKFLOW: build_loop.yml
+  BUILD_JOB_NAME: Build
+  MAX_AGE_DAYS: 28
+  FORCE_BUILD: ${{ inputs.force_build || false }}
+
+concurrency:
+  group: heartbeat
+  cancel-in-progress: false
+
+jobs:
+  heartbeat:
+    name: Keep Build Loop alive
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check access token
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The GH_PAT secret is unset or empty. Set it and try again."
+            exit 2
+          fi
+          if ! gh api "repos/$REPO" --jq '.full_name' > /dev/null; then
+            echo "::error::Unable to connect to GitHub using the GH_PAT secret. Verify that the token exists and has not expired at https://github.com/settings/tokens, then update the secret."
+            exit 2
+          fi
+
+      - name: Re-enable workflows
+        run: |
+          set -euo pipefail
+          for wf in "$BUILD_WORKFLOW" heartbeat.yml; do
+            before=$(gh api "repos/$REPO/actions/workflows/$wf" --jq '.state')
+            gh api -X PUT "repos/$REPO/actions/workflows/$wf/enable" > /dev/null
+            after=$(gh api "repos/$REPO/actions/workflows/$wf" --jq '.state')
+            echo "$wf: $before -> $after"
+            echo "- \`$wf\`: $before -> $after" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$after" != "active" ]; then
+              echo "::error::Could not enable $wf (state is '$after')."
+              exit 1
+            fi
+          done
+
+      - name: Decide whether a build is due
+        id: due
+        run: |
+          set -euo pipefail
+
+          # A run that is still going means there is nothing to do yet.
+          running=$(gh api "repos/$REPO/actions/workflows/$BUILD_WORKFLOW/runs?per_page=10" \
+            --jq '[.workflow_runs[] | select(.status != "completed")] | length')
+
+          # Runs can "succeed" in a few seconds with the Build job skipped,
+          # so look at the Build job itself, newest run first.
+          last=""
+          for id in $(gh api "repos/$REPO/actions/workflows/$BUILD_WORKFLOW/runs?status=success&per_page=20" \
+            --jq '.workflow_runs[].id'); do
+            t=$(gh api "repos/$REPO/actions/runs/$id/jobs" \
+              --jq "[.jobs[] | select(.name == \"$BUILD_JOB_NAME\" and .conclusion == \"success\")][0].completed_at // empty")
+            if [ -n "$t" ]; then
+              last="$t"
+              break
+            fi
+          done
+
+          if [ -n "$last" ]; then
+            age=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 86400 ))
+            echo "Last successful build: $last ($age days ago)"
+            echo "- Last successful build: $last ($age days ago)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            age=-1
+            echo "No successful build found in the recent run history."
+            echo "- No successful build found in the recent run history" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          due=false
+          reason="last build is recent"
+          if [ "$running" -gt 0 ]; then
+            reason="a Build Loop run is already in progress"
+          elif [ "$FORCE_BUILD" = "true" ]; then
+            due=true
+            reason="force_build was selected"
+          elif [ "$age" -lt 0 ]; then
+            due=true
+            reason="no successful build found"
+          elif [ "$age" -ge "$MAX_AGE_DAYS" ]; then
+            due=true
+            reason="last build is $age days old (limit $MAX_AGE_DAYS)"
+          fi
+
+          echo "Build due: $due ($reason)"
+          echo "- Build due: **$due** ($reason)" >> "$GITHUB_STEP_SUMMARY"
+          echo "due=$due" >> "$GITHUB_OUTPUT"
+
+      - name: Start Build Loop
+        if: steps.due.outputs.due == 'true'
+        run: |
+          set -euo pipefail
+          branch=$(gh api "repos/$REPO" --jq '.default_branch')
+          newest_before=$(gh api "repos/$REPO/actions/workflows/$BUILD_WORKFLOW/runs?per_page=1" \
+            --jq '.workflow_runs[0].id // 0')
+
+          gh api -X POST "repos/$REPO/actions/workflows/$BUILD_WORKFLOW/dispatches" -f ref="$branch"
+          echo "Requested a Build Loop run on '$branch'."
+
+          # Confirm that the run really appeared.
+          for attempt in $(seq 1 12); do
+            sleep 10
+            newest=$(gh api "repos/$REPO/actions/workflows/$BUILD_WORKFLOW/runs?per_page=1" \
+              --jq '.workflow_runs[0].id // 0')
+            if [ "$newest" != "$newest_before" ]; then
+              url=$(gh api "repos/$REPO/actions/runs/$newest" --jq '.html_url')
+              echo "Build Loop started: $url"
+              echo "- Build Loop started: $url" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+
+          echo "::error::Build Loop was requested but no new run appeared. Open the Actions tab, enable '4. Build Loop' and run it manually."
+          exit 1
